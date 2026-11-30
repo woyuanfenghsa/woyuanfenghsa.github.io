@@ -667,9 +667,11 @@
                 "图像/视频训练范式 · 少步蒸馏 · 强化学习 · 少步蒸馏强化 · 画质修复 · 打光光影 · 色彩迁移 · 表情人像"
             )}</p>
             <div class="radar-banner-meta">
-              <span>⏱ 最近更新：${escapeHtml(meta.updatedAt || "等待首次同步")}</span>
+              <span>📅 最新论文日：${escapeHtml(meta.latestDate || "暂无")}</span>
               <span>·</span>
-              <span>🤖 ${escapeHtml(meta.schedule || "每日自动从 arXiv 更新")}</span>
+              <span>⏱ 最近入库：${escapeHtml(meta.updatedAt || "等待首次同步")}</span>
+              <span>·</span>
+              <span>🤖 ${escapeHtml(meta.schedule || "每日自动同步 arXiv")}</span>
             </div>
           </div>
           <a

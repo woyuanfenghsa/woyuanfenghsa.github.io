@@ -4,20 +4,22 @@ from __future__ import annotations
 """
 Daily arXiv Paper Radar for Zhewei Liu (刘哲维)
 ------------------------------------------------
-Automatically fetches recent arXiv papers in Generative Vision:
-- Core Paradigms (通用核心): Few-Step Distillation + RL, Few-Step Distillation,
-  Image/Video RL & Preference Alignment, Image/Video Training Paradigms & Architectures
-- Project Domains (主力项目): Image/Video Restoration & Quality Enhancement,
-  Lighting / Relighting / Shadow, Color Transfer / Grading, Facial Expression & Portrait Editing
+Dual-source, zero-lag daily arXiv paper fetcher & project-relevance scorer:
+1. Official zero-lag daily listings (`arxiv.org/list/cs.CV/new`, `cs.GR/new`)
+   - Captures EVERY new + cross-listed paper the moment arXiv announces it
+   - Uses arXiv's official announcement date so Monday releases show up under Monday
+2. Broad + targeted arXiv Atom API queries (`export.arxiv.org/api/query`)
+   - Ensures multi-day backfill and coverage across cs.CV, cs.GR, cs.LG, eess.IV
+   - Retries on empty responses or transient network errors
 
-Scores each paper (1-5 stars) by project relevance, groups them by date (YYYY-MM-DD),
-merges with existing daily-papers.js (keeping up to 60 days), and writes daily-papers.js.
-Uses Python 3 standard library only (zero external dependencies for GitHub Actions).
+Only updates daily-papers.js when new papers or meaningful data changes occur
+(no noisy empty commits on weekends / US holidays when arXiv does not publish).
+Uses Python 3 standard library only.
 """
 
 import datetime
+import html as html_lib
 import json
-import os
 import re
 import time
 import urllib.parse
@@ -28,13 +30,20 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parent
 OUTPUT_FILE = ROOT_DIR / "daily-papers.js"
 MAX_DAYS_TO_KEEP = 60
-MAX_PAPERS_PER_DAY = 28
+MAX_PAPERS_PER_DAY = 45
 MIN_SCORE_THRESHOLD = 28
 
-USER_AGENT = "ZheweiPaperRadar/1.0 (https://woyuanfenghsa.github.io; automated daily arXiv digest)"
+USER_AGENT = "ZheweiPaperRadar/2.0 (https://woyuanfenghsa.github.io; automated daily arXiv digest)"
 
-# 3 focused arXiv queries covering core generative vision paradigms + project domains
+NEW_LIST_CATEGORIES = ["cs.CV", "cs.GR"]
+
+# Broad + focused arXiv API queries for multi-day coverage & backfill
 ARXIV_QUERIES = [
+    {
+        "name": "cv_recent_broad",
+        "query": "cat:cs.CV",
+        "max_results": 220,
+    },
     {
         "name": "core_paradigms",
         "query": (
@@ -42,10 +51,9 @@ ARXIV_QUERIES = [
             'ti:diffusion OR ti:"flow matching" OR ti:rectified OR ti:distillation '
             'OR ti:GRPO OR ti:DPO OR ti:RLHF OR ti:"few-step" OR ti:consistency '
             'OR ti:DiT OR ti:VAE OR abs:"few-step" OR abs:"flow matching" '
-            'OR abs:"step distillation" OR abs:"distribution matching distillation" '
-            'OR abs:"diffusion model" AND abs:"reinforcement learning")'
+            'OR abs:"step distillation" OR abs:"distribution matching distillation")'
         ),
-        "max_results": 200,
+        "max_results": 180,
     },
     {
         "name": "restoration_lighting_color",
@@ -56,7 +64,7 @@ ARXIV_QUERIES = [
             'OR "image restoration" OR "video restoration" OR "super-resolution" '
             'OR "super resolution" OR deblurring OR "low-light" OR "shadow generation" OR "shadow removal")'
         ),
-        "max_results": 160,
+        "max_results": 150,
     },
     {
         "name": "expression_portrait_video",
@@ -66,13 +74,12 @@ ARXIV_QUERIES = [
             'OR "talking head" OR "face reenactment" OR "portrait relighting" '
             'OR "head avatar" OR "video diffusion" OR "video generation" OR "video editing")'
         ),
-        "max_results": 160,
+        "max_results": 150,
     },
 ]
 
 # ---------- Relevance Scoring Rules ----------
 
-# Must contain an explicit visual / image / video / portrait / lighting / restoration context
 VISUAL_CONTEXT_GUARD = re.compile(
     r"\b("
     r"image|images|video|videos|visual|vision|photo|photographic|portrait|portraits|"
@@ -87,7 +94,6 @@ VISUAL_CONTEXT_GUARD = re.compile(
     re.I,
 )
 
-# Exclude clearly off-topic domains (pure LLM / TTS / Speech / Robotics / Embodied / Medical / Remote Sensing)
 HARD_EXCLUDE = re.compile(
     r"\b("
     r"text[- ]to[- ]speech|\btts\b|speech synthesis|voice cloning|audio generation|"
@@ -101,7 +107,6 @@ HARD_EXCLUDE = re.compile(
     re.I,
 )
 
-# Core general paradigms (最核心通用方向)
 CORE_RULES = [
     {
         "tag": "少步蒸馏",
@@ -147,6 +152,7 @@ CORE_RULES = [
             r"\bpost[- ]training\b.{0,30}\b(diffusion|flow|video|image|generat)",
             r"\b(diffusion|flow|video|image|generat).{0,30}\bpost[- ]training\b",
             r"\breward model",
+            r"\breward (learning|finetuning|fine[- ]tuning|optimization|shaping)\b",
             r"\bpreference (optimization|alignment|tuning|learning)\b",
             r"\bpolicy gradient\b",
             r"\badvantage[- ]weighted\b",
@@ -182,7 +188,6 @@ CORE_RULES = [
     },
 ]
 
-# Project vertical application domains (主力落地领域)
 DOMAIN_RULES = [
     {
         "tag": "打光与光影",
@@ -192,7 +197,7 @@ DOMAIN_RULES = [
             r"\brelight(ing|able|ed)?\b",
             r"\blighting (control|editing|transfer|synthesis|estimation|generation)\b",
             r"\blight (control|editing|transfer|transport|direction|source)\b",
-            r"\billumination (control|editing|transfer|harmonization|estimation)\b",
+            r"\billumination (control|editing|transfer|harmonization|estimation|learning)\b",
             r"\bshadow (generation|synthesis|removal|editing|casting|harmonization)\b",
             r"\bneural shading\b|\binverse rendering\b|\bintrinsic (decomposition|prior|image)",
             r"\bic[- ]light\b|\bflash photography\b|\bhdr (imaging|generation|relight)",
@@ -214,6 +219,7 @@ DOMAIN_RULES = [
             r"\bcolor (style|palette|consistency|correction|enhancement|retouching|editing)\b",
             r"\bwhite balance\b|\bphotographic (style|look|retouching)\b",
             r"\bappearance transfer\b|\bstyle[- ]?consistent color\b",
+            r"\bmakeup transfer\b",
         ],
     },
     {
@@ -232,6 +238,7 @@ DOMAIN_RULES = [
             r"\bface restoration\b|\bportrait restoration\b",
             r"\bdehaz(ing|e)\b|\bderain(ing)?\b|\bdesnow(ing)?\b",
             r"\breal[- ]world (sr|super[- ]resolution|restoration)\b",
+            r"\braw[- ]to[- ]rgb\b",
         ],
     },
     {
@@ -267,6 +274,95 @@ def base_arxiv_id(aid: str) -> str:
     return re.sub(r"v\d+$", "", aid.strip(), flags=re.I)
 
 
+def strip_tags(raw: str) -> str:
+    return " ".join(html_lib.unescape(re.sub(r"<[^>]+>", " ", raw)).split())
+
+
+def parse_arxiv_banner_date(text: str) -> str:
+    # e.g., "Thursday, 26 November 2026" -> "2026-11-26"
+    m = re.search(r"(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})", text)
+    if not m:
+        return ""
+    try:
+        dt = datetime.datetime.strptime(f"{m.group(1)} {m.group(2)} {m.group(3)}", "%d %B %Y")
+        return dt.strftime("%Y-%m-%d")
+    except ValueError:
+        return ""
+
+
+def fetch_new_listing(category: str) -> list:
+    """Zero-lag scrape of https://arxiv.org/list/<cat>/new (New + Cross submissions only)."""
+    url = f"https://arxiv.org/list/{category}/new"
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    html = ""
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                html = resp.read().decode("utf-8", errors="replace")
+            if html:
+                break
+        except Exception as exc:
+            print(f"  [warn] /list/{category}/new attempt {attempt + 1} failed: {exc}")
+            time.sleep(2 * (attempt + 1))
+
+    if not html:
+        return []
+
+    m_date = re.search(r"Showing new listings for\s+([^<]+)", html)
+    announced_date = parse_arxiv_banner_date(m_date.group(1)) if m_date else ""
+    if not announced_date:
+        return []
+
+    # Exclude "Replacement submissions" so old replaced papers are not treated as brand-new papers
+    main_section = re.split(r"<h3[^>]*>\s*Replacement submissions", html, maxsplit=1, flags=re.I)[0]
+    dts = re.findall(r"<dt>(.*?)</dt>", main_section, re.S)
+    dds = re.findall(r"<dd>(.*?)</dd>", main_section, re.S)
+
+    results = []
+    for dt_html, dd_html in zip(dts, dds):
+        m_id = re.search(r'href\s*=\s*"/abs/([^"]+)"', dt_html)
+        if not m_id:
+            continue
+        aid = m_id.group(1).strip()
+
+        m_title = re.search(r"<div class=['\"]list-title[^'\"]*['\"]>(.*?)</div>", dd_html, re.S)
+        title = strip_tags(m_title.group(1)) if m_title else ""
+        title = re.sub(r"^Title:\s*", "", title, flags=re.I).strip()
+
+        m_auth = re.search(r"<div class=['\"]list-authors['\"]>(.*?)</div>", dd_html, re.S)
+        authors = (
+            [strip_tags(a) for a in re.findall(r"<a[^>]*>(.*?)</a>", m_auth.group(1), re.S)]
+            if m_auth
+            else []
+        )
+
+        m_abs = re.search(r"<p class=['\"]mathjax['\"]>(.*?)</p>", dd_html, re.S)
+        abstract = strip_tags(m_abs.group(1)) if m_abs else ""
+
+        m_subj = re.search(r"<div class=['\"]list-subjects['\"]>(.*?)</div>", dd_html, re.S)
+        cats = re.findall(r"\(([a-z\-]+\.[A-Z\-]+)\)", m_subj.group(1)) if m_subj else [category]
+
+        if not title:
+            continue
+        results.append(
+            {
+                "arxiv": aid,
+                "baseId": base_arxiv_id(aid),
+                "title": title,
+                "abstract": abstract,
+                "published": announced_date,
+                "announcedDate": announced_date,
+                "updated": announced_date,
+                "authors": authors[:6],
+                "authorCount": len(authors),
+                "arxivCats": cats[:4] or [category],
+                "url": f"https://arxiv.org/abs/{aid}",
+                "pdf": f"https://arxiv.org/pdf/{aid}",
+            }
+        )
+    return results
+
+
 def fetch_query(query: str, max_results: int) -> list:
     params = urllib.parse.urlencode(
         {
@@ -279,50 +375,56 @@ def fetch_query(query: str, max_results: int) -> list:
     url = f"https://export.arxiv.org/api/query?{params}"
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
 
-    last_err = None
-    for attempt in range(3):
+    results = []
+    for attempt in range(4):
         try:
             with urllib.request.urlopen(req, timeout=35) as resp:
                 xml_bytes = resp.read()
-            break
+            root = ET.fromstring(xml_bytes)
+            ns = {"atom": "http://www.w3.org/2005/Atom"}
+            parsed = []
+            for entry in root.findall("atom:entry", ns):
+                raw_id = (entry.findtext("atom:id", "", ns) or "").strip()
+                aid = raw_id.split("/abs/")[-1].strip()
+                if not aid or "api/errors" in raw_id:
+                    continue
+                title = " ".join((entry.findtext("atom:title", "", ns) or "").split())
+                abstract = " ".join((entry.findtext("atom:summary", "", ns) or "").split())
+                published = (entry.findtext("atom:published", "", ns) or "")[:10]
+                updated = (entry.findtext("atom:updated", "", ns) or "")[:10]
+                authors = [
+                    " ".join((a.findtext("atom:name", "", ns) or "").split())
+                    for a in entry.findall("atom:author", ns)
+                ]
+                cats = [
+                    c.attrib.get("term", "")
+                    for c in entry.findall("atom:category", ns)
+                    if c.attrib.get("term")
+                ]
+                parsed.append(
+                    {
+                        "arxiv": aid,
+                        "baseId": base_arxiv_id(aid),
+                        "title": title,
+                        "abstract": abstract,
+                        "published": published,
+                        "announcedDate": "",
+                        "updated": updated,
+                        "authors": authors[:6],
+                        "authorCount": len(authors),
+                        "arxivCats": cats[:4],
+                        "url": f"https://arxiv.org/abs/{aid}",
+                        "pdf": f"https://arxiv.org/pdf/{aid}",
+                    }
+                )
+            if parsed:
+                results = parsed
+                break
+            print(f"  [warn] arXiv API returned 0 entries on attempt {attempt + 1}, retrying...")
         except Exception as exc:
-            last_err = exc
-            time.sleep(3 * (attempt + 1))
-    else:
-        raise RuntimeError(f"Failed to fetch arXiv query after 3 retries: {last_err}")
+            print(f"  [warn] arXiv API attempt {attempt + 1} failed: {exc}")
+        time.sleep(3.5 * (attempt + 1))
 
-    root = ET.fromstring(xml_bytes)
-    ns = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
-    results = []
-    for entry in root.findall("atom:entry", ns):
-        raw_id = (entry.findtext("atom:id", "", ns) or "").strip()
-        aid = raw_id.split("/abs/")[-1].strip()
-        if not aid or "api/errors" in raw_id:
-            continue
-        title = " ".join((entry.findtext("atom:title", "", ns) or "").split())
-        abstract = " ".join((entry.findtext("atom:summary", "", ns) or "").split())
-        published = (entry.findtext("atom:published", "", ns) or "")[:10]
-        updated = (entry.findtext("atom:updated", "", ns) or "")[:10]
-        authors = [
-            " ".join((a.findtext("atom:name", "", ns) or "").split())
-            for a in entry.findall("atom:author", ns)
-        ]
-        cats = [c.attrib.get("term", "") for c in entry.findall("atom:category", ns) if c.attrib.get("term")]
-        results.append(
-            {
-                "arxiv": aid,
-                "baseId": base_arxiv_id(aid),
-                "title": title,
-                "abstract": abstract,
-                "published": published,
-                "updated": updated,
-                "authors": authors[:6],
-                "authorCount": len(authors),
-                "arxivCats": cats[:4],
-                "url": f"https://arxiv.org/abs/{aid}",
-                "pdf": f"https://arxiv.org/pdf/{aid}",
-            }
-        )
     return results
 
 
@@ -331,10 +433,16 @@ def score_paper(paper: dict) -> dict | None:
     abstract = paper["abstract"]
     full_text = f"{title}\n{abstract}"
 
-    # Must belong to explicit visual/image/video domain and not pure LLM/TTS/Robotics/Medical
     if not VISUAL_CONTEXT_GUARD.search(full_text):
         return None
-    if HARD_EXCLUDE.search(title) or (HARD_EXCLUDE.search(abstract) and not re.search(r"\b(relight|color grading|color transfer|image restoration|video restoration|super[- ]resolution|facial expression|portrait|video diffusion|text[- ]to[- ]image|text[- ]to[- ]video)\b", title, re.I)):
+    if HARD_EXCLUDE.search(title) or (
+        HARD_EXCLUDE.search(abstract)
+        and not re.search(
+            r"\b(relight|color grading|color transfer|image restoration|video restoration|super[- ]resolution|facial expression|portrait|video diffusion|text[- ]to[- ]image|text[- ]to[- ]video)\b",
+            title,
+            re.I,
+        )
+    ):
         return None
 
     score = 0
@@ -360,24 +468,19 @@ def score_paper(paper: dict) -> dict | None:
     if not core_tags and not domain_tags:
         return None
 
-    # Special combo tag: 少步蒸馏强化 (Distillation + RL together!)
     if "少步蒸馏" in core_tags and "强化学习" in core_tags:
         core_tags.insert(0, "少步蒸馏强化")
         score += 18
 
-    # Synergy: Core paradigm + Project vertical domain (直接命中核心+项目双高相关)
     if core_tags and domain_tags:
         score += 16
 
-    # Synergy: Multiple general core paradigms
     if len([t for t in core_tags if t != "少步蒸馏强化"]) >= 2:
         score += 10
 
-    # Synergy: Multiple project domains
     if len(domain_tags) >= 2:
         score += 8
 
-    # Modality detection (图像 / 视频 / 图像 & 视频)
     has_video = bool(VIDEO_PATTERN.search(full_text))
     has_image = bool(IMAGE_PATTERN.search(full_text))
     if has_video and has_image:
@@ -393,11 +496,6 @@ def score_paper(paper: dict) -> dict | None:
     if score < MIN_SCORE_THRESHOLD:
         return None
 
-    # Calibrated 5-star scale:
-    # 5★ (>= 80): Dual-pillar bullseye (Core × Domain, Few-Step RL, or Multi-Core with title hit)
-    # 4★ (52..79): Strong direct hit on Distillation / RL / Training Paradigm / Relighting / Color / Restoration / Expression
-    # 3★ (38..51): Solid single-pillar match
-    # 2★ (28..37): Adjacent read
     if score >= 80:
         stars = 5
     elif score >= 52:
@@ -407,7 +505,6 @@ def score_paper(paper: dict) -> dict | None:
     else:
         stars = 2
 
-    # Build concise Chinese match rationale
     parts = []
     if core_tags:
         parts.append(f"通用核心【{' · '.join(core_tags)}】")
@@ -417,8 +514,8 @@ def score_paper(paper: dict) -> dict | None:
         parts.append(f"模态【{modality}】")
     reason = "命中 " + " + ".join(parts)
 
-    # Compact tags list for filtering
     all_tags = list(dict.fromkeys(core_tags + domain_tags + (["视频方向"] if has_video else [])))
+    display_date = paper.get("announcedDate") or paper.get("published") or ""
 
     return {
         "id": f"daily_{paper['baseId']}",
@@ -427,7 +524,7 @@ def score_paper(paper: dict) -> dict | None:
         "title": title,
         "authors": paper["authors"],
         "authorCount": paper["authorCount"],
-        "date": paper["published"],
+        "date": display_date,
         "updated": paper["updated"],
         "modality": modality,
         "stars": stars,
@@ -443,13 +540,13 @@ def score_paper(paper: dict) -> dict | None:
     }
 
 
-def load_existing_daily() -> dict:
+def load_existing_daily() -> tuple[dict, dict]:
     if not OUTPUT_FILE.exists():
-        return {}
+        return {}, {}
     text = OUTPUT_FILE.read_text(encoding="utf-8")
     m = re.search(r"window\.DAILY_PAPERS\s*=\s*(\{.*\})\s*;?\s*$", text, re.S)
     if not m:
-        return {}
+        return {}, {}
     try:
         data = json.loads(m.group(1))
         existing = {}
@@ -458,39 +555,61 @@ def load_existing_daily() -> dict:
                 bid = p.get("baseId") or base_arxiv_id(p.get("arxiv", ""))
                 if bid:
                     existing[bid] = p
-        return existing
+        return existing, data
     except Exception:
-        return {}
+        return {}, {}
 
 
 def main() -> None:
-    existing_map = load_existing_daily()
+    existing_map, old_payload = load_existing_daily()
+    old_ids = set(existing_map.keys())
     print(f"Loaded {len(existing_map)} existing daily papers from {OUTPUT_FILE.name}")
 
-    raw_by_id = {}
-    for idx, q in enumerate(ARXIV_QUERIES):
+    raw_by_id: dict[str, dict] = {}
+
+    # 1. Zero-lag official daily announcements (/list/<cat>/new) first
+    for idx, cat in enumerate(NEW_LIST_CATEGORIES):
         if idx > 0:
-            time.sleep(3.2)  # Respect arXiv API rate limit
-        print(f"Querying arXiv [{q['name']}] (max={q['max_results']})...")
+            time.sleep(2.0)
+        print(f"Fetching zero-lag arXiv daily listing [/list/{cat}/new]...")
+        entries = fetch_new_listing(cat)
+        ann = entries[0]["announcedDate"] if entries else "none"
+        print(f"  -> fetched {len(entries)} new/cross entries (announced={ann})")
+        for e in entries:
+            bid = e["baseId"]
+            if bid not in raw_by_id:
+                raw_by_id[bid] = e
+
+    # 2. Broad + targeted arXiv Atom API queries for backfill & wider categories
+    for q in ARXIV_QUERIES:
+        time.sleep(3.2)
+        print(f"Querying arXiv API [{q['name']}] (max={q['max_results']})...")
         entries = fetch_query(q["query"], q["max_results"])
         print(f"  -> fetched {len(entries)} entries")
         for e in entries:
             bid = e["baseId"]
             if bid not in raw_by_id:
                 raw_by_id[bid] = e
+            elif not raw_by_id[bid].get("abstract") and e.get("abstract"):
+                raw_by_id[bid]["abstract"] = e["abstract"]
 
     print(f"Total unique raw entries fetched: {len(raw_by_id)}")
 
+    new_ids = []
     scored_count = 0
     for bid, entry in raw_by_id.items():
         scored = score_paper(entry)
         if scored:
             scored_count += 1
+            # Keep previously recorded date if already present (avoid moving old items across days)
+            if bid in existing_map and existing_map[bid].get("date") and not entry.get("announcedDate"):
+                scored["date"] = existing_map[bid]["date"]
+            if bid not in old_ids:
+                new_ids.append(bid)
             existing_map[bid] = scored
 
-    print(f"Matched & scored {scored_count} relevant papers in this fetch.")
+    print(f"Matched & scored {scored_count} relevant papers ({len(new_ids)} brand-new papers added).")
 
-    # Group by submission date (YYYY-MM-DD)
     by_day: dict[str, list] = {}
     for p in existing_map.values():
         d = p.get("date") or ""
@@ -498,7 +617,6 @@ def main() -> None:
             continue
         by_day.setdefault(d, []).append(p)
 
-    # Sort dates descending, keep latest MAX_DAYS_TO_KEEP days
     sorted_dates = sorted(by_day.keys(), reverse=True)[:MAX_DAYS_TO_KEEP]
 
     days_list = []
@@ -522,6 +640,14 @@ def main() -> None:
             }
         )
 
+    # Skip rewriting if no papers changed at all (prevents empty weekend/holiday commits)
+    old_days = old_payload.get("days", [])
+    if old_days and json.dumps(old_days, ensure_ascii=False, sort_keys=True) == json.dumps(
+        days_list, ensure_ascii=False, sort_keys=True
+    ):
+        print("No new or changed papers compared to existing daily-papers.js. Skipping write.")
+        return
+
     bj_tz = datetime.timezone(datetime.timedelta(hours=8))
     now_bj = datetime.datetime.now(bj_tz).strftime("%Y-%m-%d %H:%M (UTC+8)")
 
@@ -532,7 +658,7 @@ def main() -> None:
             "totalPapers": total_papers,
             "star5Total": star5_total,
             "latestDate": sorted_dates[0] if sorted_dates else "",
-            "schedule": "每日 08:30 (北京时间) GitHub Actions 自动抓取 arXiv",
+            "schedule": "每日 10:30 / 16:30 (北京时间) 自动同步 arXiv（工作日发布，周末/美节假日停更）",
             "focusSummary": "图像/视频训练范式 · 少步蒸馏 · 强化学习 · 少步蒸馏强化 · 画质修复 · 打光光影 · 色彩迁移 · 表情人像",
         },
         "days": days_list,
@@ -549,11 +675,11 @@ def main() -> None:
         encoding="utf-8",
     )
 
-    print(f"Wrote {OUTPUT_FILE} | days={len(days_list)}, papers={total_papers}, 5-star={star5_total}")
+    print(f"Wrote {OUTPUT_FILE} | days={len(days_list)}, papers={total_papers}, 5-star={star5_total}, new={len(new_ids)}")
     for d in days_list[:5]:
         print(f"  {d['date']}: {d['count']} papers (5★: {d['star5Count']}, 4★: {d['star4Count']})")
         for p in d["papers"][:3]:
-            print(f"     {'★'*p['stars']}{'☆'*(5-p['stars'])} ({p['score']}) [{p['modality']}] {p['title'][:75]} | {p['reason']}")
+            print(f"     {'★'*p['stars']}{'☆'*(5-p['stars'])} ({p['score']}) [{p['modality']}] {p['title'][:72]} | {p['reason']}")
 
 
 if __name__ == "__main__":
