@@ -2,9 +2,10 @@ name: Daily arXiv Paper Radar
 
 on:
   schedule:
-    # Run twice daily: 02:30 UTC (10:30 Beijing) & 08:30 UTC (16:30 Beijing)
-    - cron: "30 2 * * *"
-    - cron: "30 8 * * *"
+    # Run 3 times daily (Beijing Time: 09:45, 13:30, 18:00)
+    - cron: "45 1 * * *"
+    - cron: "30 5 * * *"
+    - cron: "0 10 * * *"
   workflow_dispatch:
 
 permissions:
