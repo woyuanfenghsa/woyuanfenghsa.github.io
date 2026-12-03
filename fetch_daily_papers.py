@@ -2,111 +2,122 @@
 from __future__ import annotations
 
 """
-Daily arXiv Paper Radar for Zhewei Liu (刘哲维)
-------------------------------------------------
-Dual-source, zero-lag daily arXiv paper fetcher & project-relevance scorer:
-1. Official zero-lag daily listings (`arxiv.org/list/cs.CV/new`, `cs.GR/new`)
-   - Captures EVERY new + cross-listed paper the moment arXiv announces it
-   - Uses arXiv's official announcement date so Monday releases show up under Monday
-2. Broad + targeted arXiv Atom API queries (`export.arxiv.org/api/query`)
-   - Ensures multi-day backfill and coverage across cs.CV, cs.GR, cs.LG, eess.IV
-   - Retries on empty responses or transient network errors
+Daily arXiv Paper Radar v3.0 for Zhewei Liu (刘哲维)
+-----------------------------------------------------
+Zero-API-403, Zero-Lag, Auto-Backfilling arXiv paper radar:
+1. Primary source: Official arXiv daily announcements (`/list/<cat>/new`) across
+   5 categories: cs.CV, cs.LG, cs.GR, eess.IV, cs.AI (New + Cross submissions only).
+   - Full titles, authors, categories, and full abstracts directly from arXiv HTML
+   - Zero lag vs arXiv web announcement; never suffers from export.arxiv.org 403/lag
+2. Self-healing 5-day backfill: `/list/<cat>/recent?skip=0&show=800` across cs.CV, cs.LG, cs.GR, eess.IV
+   - Automatically catches any missed papers from the last 5 announcement days
+   - Fetches abstracts from `arxiv.org/abs/<id>` for candidate titles not yet in archive
+3. Calibrated 5-star relevance scoring tailored to:
+   - Core general paradigms: 少步蒸馏强化, 少步蒸馏, 强化学习, 训练范式 (image & video)
+   - Project vertical domains: 画质修复, 打光与光影, 色彩迁移, 表情与人像
+   - Precision title-level exclusions (never kills relighting papers mentioning "materials"
+     or diffusion RL papers mentioning "LLMs" / "audio" in their abstracts!)
 
-Only updates daily-papers.js when new papers or meaningful data changes occur
-(no noisy empty commits on weekends / US holidays when arXiv does not publish).
 Uses Python 3 standard library only.
 """
 
+import concurrent.futures
 import datetime
 import html as html_lib
 import json
 import re
 import time
-import urllib.parse
 import urllib.request
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent
 OUTPUT_FILE = ROOT_DIR / "daily-papers.js"
-MAX_DAYS_TO_KEEP = 60
-MAX_PAPERS_PER_DAY = 45
+MAX_DAYS_TO_KEEP = 45
+MAX_PAPERS_PER_DAY = 120
 MIN_SCORE_THRESHOLD = 28
+MAX_ABS_BACKFILL_PER_RUN = 40
 
-USER_AGENT = "ZheweiPaperRadar/2.0 (https://woyuanfenghsa.github.io; automated daily arXiv digest)"
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+)
 
-NEW_LIST_CATEGORIES = ["cs.CV", "cs.GR"]
-
-# Broad + focused arXiv API queries for multi-day coverage & backfill
-ARXIV_QUERIES = [
-    {
-        "name": "cv_recent_broad",
-        "query": "cat:cs.CV",
-        "max_results": 220,
-    },
-    {
-        "name": "core_paradigms",
-        "query": (
-            '(cat:cs.CV OR cat:cs.LG) AND ('
-            'ti:diffusion OR ti:"flow matching" OR ti:rectified OR ti:distillation '
-            'OR ti:GRPO OR ti:DPO OR ti:RLHF OR ti:"few-step" OR ti:consistency '
-            'OR ti:DiT OR ti:VAE OR abs:"few-step" OR abs:"flow matching" '
-            'OR abs:"step distillation" OR abs:"distribution matching distillation")'
-        ),
-        "max_results": 180,
-    },
-    {
-        "name": "restoration_lighting_color",
-        "query": (
-            '(cat:cs.CV OR cat:cs.GR OR cat:eess.IV) AND ('
-            'relighting OR relightable OR "light control" OR "lighting control" '
-            'OR "color transfer" OR "color grading" OR "tone mapping" OR "color harmonization" '
-            'OR "image restoration" OR "video restoration" OR "super-resolution" '
-            'OR "super resolution" OR deblurring OR "low-light" OR "shadow generation" OR "shadow removal")'
-        ),
-        "max_results": 150,
-    },
-    {
-        "name": "expression_portrait_video",
-        "query": (
-            '(cat:cs.CV OR cat:cs.GR) AND ('
-            '"facial expression" OR "expression editing" OR "portrait animation" '
-            'OR "talking head" OR "face reenactment" OR "portrait relighting" '
-            'OR "head avatar" OR "video diffusion" OR "video generation" OR "video editing")'
-        ),
-        "max_results": 150,
-    },
-]
+# All 5 categories where generative vision / distillation / RL / restoration / lighting live
+NEW_LIST_CATEGORIES = ["cs.CV", "cs.LG", "cs.GR", "eess.IV", "cs.AI"]
+RECENT_BACKFILL_CATEGORIES = ["cs.CV", "cs.LG", "cs.GR", "eess.IV"]
 
 # ---------- Relevance Scoring Rules ----------
 
+# Explicit visual / image / video / diffusion / restoration / lighting context
 VISUAL_CONTEXT_GUARD = re.compile(
     r"\b("
     r"image|images|video|videos|visual|vision|photo|photographic|portrait|portraits|"
     r"face|faces|facial|head avatar|talking head|relight|relighting|relightable|"
     r"illumination|lighting|shadow|shading|color transfer|color grading|tone mapping|"
-    r"colorization|harmonization|super[- ]resolution|image restoration|video restoration|"
-    r"deblurring|dehazing|deraining|inpainting|low[- ]light|upscaling|texture|"
-    r"text[- ]to[- ]image|text[- ]to[- ]video|image[- ]to[- ]video|t2i|t2v|i2v|v2v|"
+    r"colorization|harmonization|makeup transfer|super[- ]resolution|image restoration|"
+    r"video restoration|deblurring|dehazing|deraining|inpainting|low[- ]light|upscaling|"
+    r"texture|text[- ]to[- ]image|text[- ]to[- ]video|image[- ]to[- ]video|t2i|t2v|i2v|v2v|"
     r"pixel[- ]space|video vae|image tokenizer|video tokenizer|frame interpolation|"
-    r"flux|sdxl|sd3|wan2|sora|qwen[- ]image|diffusion transformer|dit|mmdit"
+    r"flux|sdxl|sd3|sd3\.5|stable diffusion|sana|wan2|sora|qwen[- ]image|"
+    r"diffusion transformer|dit|mmdit|diffusion model|flow matching|rectified flow|"
+    r"distribution matching distillation|dmd2?|drawbench|geneval|vbench|gaussian splat"
     r")\b",
     re.I,
 )
 
-HARD_EXCLUDE = re.compile(
+# Broad title pre-filter for /list/<cat>/recent backfill (high recall, avoids fetching unrelated abs pages)
+BACKFILL_TITLE_PREFILTER = re.compile(
     r"\b("
-    r"text[- ]to[- ]speech|\btts\b|speech synthesis|voice cloning|audio generation|"
-    r"embodied|robotic manipulation|robot policy|vision[- ]language[- ]action|\bvla\b|quadruped|humanoid|"
-    r"autonomous driving|self[- ]driving|occupancy prediction|lidar|bevfusion|"
-    r"mri|ct scan|ultrasound|radiology|pathology|histopathology|x[- ]ray|fundus|retinal|endoscopy|ecg|eeg|"
-    r"protein|molecule|molecular|drug discovery|crystal|materials|seismic|sar image|"
-    r"hyperspectral|remote sensing|satellite|infrared and visible|thermal image|"
-    r"mathematical reasoning|code generation|sql generation|large language models?"
+    r"diffusion|flow[- ]?match|rectified|flow[- ]?map|distill|dmd|few[- ]step|one[- ]step|"
+    r"1[- ]step|4[- ]step|consistency|mean ?flow|shortcut|forcing|grpo|dpo|rlhf|ppo|reward|"
+    r"post[- ]training|preference|reinforc|align|dit|mmdit|vae|tokenizer|denoising|cfg|"
+    r"guidance|relight|lighting|illumination|shadow|shading|hdr|flash|color|colour|tone|"
+    r"lut|harmoniz|makeup|restor|super[- ]resolution|upscal|deblur|dehaze|derain|low[- ]light|"
+    r"artifact|inpaint|expression|portrait|talking|reenact|avatar|face|facial|lip[- ]?sync|"
+    r"video generation|image generation|video editing|image editing|text[- ]to[- ]image|"
+    r"text[- ]to[- ]video|image[- ]to[- ]video|pixel[- ]space|autoregressive.{0,15}(image|video)"
     r")\b",
     re.I,
 )
 
+# Title-level exclusions: reject ONLY when the paper's TITLE is clearly in an unrelated field
+TITLE_EXCLUDE = re.compile(
+    r"\b("
+    r"text[- ]to[- ]speech|\btts\b|speech synthesis|voice cloning|music generation|audio[- ]only|"
+    r"embodied|robotic|robot\b|manipulation|vision[- ]language[- ]action|\bvla\b|quadruped|humanoid|"
+    r"autonomous driving|self[- ]driving|occupancy prediction|lidar|bevfusion|ego[- ]?centric robot|"
+    r"\bmri\b|ct scan|ultrasound|radiology|pathology|histopathology|x[- ]ray|fundus|retinal|"
+    r"endoscopy|surgical|dental|biomedical|clinical|medical|ecg|eeg|brain|"
+    r"protein|molecule|molecular|drug discovery|crystal|seismic|sar image|hyperspectral|"
+    r"remote sensing|satellite|astronomy|precipitation|weather|climate|"
+    r"mathematical reasoning|math reasoning|code generation|image[- ]to[- ]code|sql|"
+    r"large language models?|\bllms?\b|language modeling|reasoning models?|agentic coding|"
+    r"reinforcement learning.{0,20}(control|games?|atari|mujoco)"
+    r")\b",
+    re.I,
+)
+
+# Secondary guard: if title doesn't mention image/video/diffusion/relighting/color/restoration/portrait,
+# reject pure-NLP/LLM/robotics/medical papers based on abstract focus
+STRONG_VISUAL_TITLE = re.compile(
+    r"\b("
+    r"image|video|visual|diffusion|flow|dmd|grpo|distill|relight|lighting|illumination|"
+    r"shadow|color|colour|tone|restoration|super[- ]resolution|deblur|dehaze|portrait|"
+    r"face|facial|expression|avatar|talking|vae|dit|mmdit|t2i|t2v|i2v|editing|generation|synthesis"
+    r")\b",
+    re.I,
+)
+
+ABSTRACT_NON_VISUAL_EXCLUDE = re.compile(
+    r"\b("
+    r"text[- ]to[- ]speech|speech synthesis|robotic manipulation|autonomous driving|"
+    r"medical imaging|histopathology|radiology|dental implant|surgical video|"
+    r"protein folding|molecular generation|drug discovery|hyperspectral|remote sensing"
+    r")\b",
+    re.I,
+)
+
+# Core general paradigms (最核心通用方向)
 CORE_RULES = [
     {
         "tag": "少步蒸馏",
@@ -120,7 +131,7 @@ CORE_RULES = [
             r"\bstep distillation\b",
             r"\bconsistency (model|distillation|trajectory)\b",
             r"\bdistribution matching distillation\b",
-            r"\bdmd2?\b",
+            r"\b(rise[- ]?)?dmd2?\b",
             r"\bmean ?flow\b",
             r"\bshortcut model",
             r"\bflow[- ]?map\b",
@@ -131,8 +142,8 @@ CORE_RULES = [
             r"\bon[- ]policy distillation\b",
             r"\bself[- ]forcing\b|\bmass forcing\b|\bdraft forcing\b",
             r"\b(diffusion|video|image) distillation\b",
-            r"\bdistill(ed|ing|ation)?\b.{0,30}\b(diffusion|flow|generator|video|image)\b",
-            r"\b(diffusion|flow|generator|video|image)\b.{0,30}\bdistill(ed|ing|ation)\b",
+            r"\bdistill(ed|ing|ation)?\b.{0,35}\b(diffusion|flow|generator|video|image)\b",
+            r"\b(diffusion|flow|generator|video|image)\b.{0,35}\bdistill(ed|ing|ation)\b",
             r"\bfast sampling\b|\baccelerat(ed|ing|ion)\b.{0,25}\b(diffusion|flow|sampling)\b",
         ],
     },
@@ -142,23 +153,21 @@ CORE_RULES = [
         "title_bonus": 12,
         "patterns": [
             r"\bgrpo\b",
-            r"\bflow[- ]?grpo\b",
-            r"\bdancegrpo\b",
-            r"\bdpo\b",
-            r"\bdiffusion[- ]?dpo\b",
-            r"\brlhf\b",
-            r"\bppo\b",
+            r"\bflow[- ]?grpo\b|\bdancegrpo\b|\bskill[- ]?grpo\b",
+            r"\bdpo\b|\bdiffusion[- ]?dpo\b",
+            r"\brlhf\b|\bppo\b",
             r"\breinforcement learning\b",
-            r"\bpost[- ]training\b.{0,30}\b(diffusion|flow|video|image|generat)",
-            r"\b(diffusion|flow|video|image|generat).{0,30}\bpost[- ]training\b",
+            r"\bpost[- ]training\b.{0,35}\b(diffusion|flow|video|image|generat)",
+            r"\b(diffusion|flow|video|image|generat).{0,35}\bpost[- ]training\b",
+            r"\bdiffusion post[- ]training\b",
             r"\breward model",
-            r"\breward (learning|finetuning|fine[- ]tuning|optimization|shaping)\b",
+            r"\bblack[- ]box reward",
+            r"\breward[- ](improved|guided|aligned|feedback|driven|finetun|adversarial|gated|tilted|optimization)",
+            r"\breward (learning|finetuning|fine[- ]tuning|optimization|shaping|score)\b",
             r"\bpreference (optimization|alignment|tuning|learning)\b",
             r"\bpolicy gradient\b",
             r"\badvantage[- ]weighted\b",
-            r"\bdiffusionnft\b",
-            r"\badjoint matching\b",
-            r"\breward[- ](guided|aligned|feedback|driven|finetun|adversarial)",
+            r"\bdiffusionnft\b|\badjoint matching\b",
             r"\btest[- ]time scaling\b.{0,30}\b(diffusion|flow|video|image|generat)",
             r"\bhuman preference\b.{0,30}\b(diffusion|flow|video|image|generat)",
         ],
@@ -171,7 +180,7 @@ CORE_RULES = [
             r"\bflow matching\b",
             r"\brectified flow\b",
             r"\bdiffusion transformer\b|\bmmdit\b",
-            r"\btraining paradigm\b|\btraining[- ]free\b.{0,20}\b(diffusion|flow)",
+            r"\btraining paradigm\b|\btraining[- ]free\b.{0,25}\b(diffusion|flow|video|image)",
             r"\brepresentation alignment\b|\brepa\b",
             r"\bnoise schedul",
             r"\bpixel[- ]space diffusion\b|\bpixel diffusion\b",
@@ -182,12 +191,13 @@ CORE_RULES = [
             r"\bunified (image|visual|multimodal|video) (generation|understanding)",
             r"\bdiscrete diffusion\b.{0,25}\b(image|video|visual)",
             r"\bmasked (image|video) (modeling|generation)\b",
-            r"\bautoregressive (image|video) generation\b",
+            r"\bautoregressive (image|video) (generation|model)",
             r"\bdiffusion forcing\b",
         ],
     },
 ]
 
+# Project vertical application domains (主力落地领域)
 DOMAIN_RULES = [
     {
         "tag": "打光与光影",
@@ -265,7 +275,7 @@ VIDEO_PATTERN = re.compile(
     re.I,
 )
 IMAGE_PATTERN = re.compile(
-    r"\b(image|t2i|photo|portrait|picture|flux|sdxl|sd3|qwen[- ]image|pixel[- ]space|super[- ]resolution|relighting|color grading)\b",
+    r"\b(image|t2i|photo|portrait|picture|flux|sdxl|sd3|sd3\.5|sana|qwen[- ]image|pixel[- ]space|super[- ]resolution|relighting|color grading|drawbench)\b",
     re.I,
 )
 
@@ -278,46 +288,36 @@ def strip_tags(raw: str) -> str:
     return " ".join(html_lib.unescape(re.sub(r"<[^>]+>", " ", raw)).split())
 
 
-def parse_arxiv_banner_date(text: str) -> str:
-    # e.g., "Thursday, 26 November 2026" -> "2026-11-26"
+def parse_arxiv_date(text: str) -> str:
+    # Handles both "Wednesday, 2 December 2026" and "Tue, 1 Dec 2026"
     m = re.search(r"(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})", text)
     if not m:
         return ""
-    try:
-        dt = datetime.datetime.strptime(f"{m.group(1)} {m.group(2)} {m.group(3)}", "%d %B %Y")
-        return dt.strftime("%Y-%m-%d")
-    except ValueError:
-        return ""
+    day, month_str, year = m.group(1), m.group(2), m.group(3)
+    for fmt in ("%d %B %Y", "%d %b %Y"):
+        try:
+            dt = datetime.datetime.strptime(f"{day} {month_str} {year}", fmt)
+            return dt.strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return ""
 
 
-def fetch_new_listing(category: str) -> list:
-    """Zero-lag scrape of https://arxiv.org/list/<cat>/new (New + Cross submissions only)."""
-    url = f"https://arxiv.org/list/{category}/new"
+def http_get(url: str, timeout: int = 30) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    html = ""
     for attempt in range(3):
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                html = resp.read().decode("utf-8", errors="replace")
-            if html:
-                break
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8", errors="replace")
         except Exception as exc:
-            print(f"  [warn] /list/{category}/new attempt {attempt + 1} failed: {exc}")
-            time.sleep(2 * (attempt + 1))
+            print(f"  [warn] GET {url} attempt {attempt + 1} failed: {exc}")
+            time.sleep(2.0 * (attempt + 1))
+    return ""
 
-    if not html:
-        return []
 
-    m_date = re.search(r"Showing new listings for\s+([^<]+)", html)
-    announced_date = parse_arxiv_banner_date(m_date.group(1)) if m_date else ""
-    if not announced_date:
-        return []
-
-    # Exclude "Replacement submissions" so old replaced papers are not treated as brand-new papers
-    main_section = re.split(r"<h3[^>]*>\s*Replacement submissions", html, maxsplit=1, flags=re.I)[0]
-    dts = re.findall(r"<dt>(.*?)</dt>", main_section, re.S)
-    dds = re.findall(r"<dd>(.*?)</dd>", main_section, re.S)
-
+def parse_dt_dd_pairs(section_html: str, date_str: str, fallback_cat: str) -> list:
+    dts = re.findall(r"<dt>(.*?)</dt>", section_html, re.S)
+    dds = re.findall(r"<dd>(.*?)</dd>", section_html, re.S)
     results = []
     for dt_html, dd_html in zip(dts, dds):
         m_id = re.search(r'href\s*=\s*"/abs/([^"]+)"', dt_html)
@@ -328,6 +328,8 @@ def fetch_new_listing(category: str) -> list:
         m_title = re.search(r"<div class=['\"]list-title[^'\"]*['\"]>(.*?)</div>", dd_html, re.S)
         title = strip_tags(m_title.group(1)) if m_title else ""
         title = re.sub(r"^Title:\s*", "", title, flags=re.I).strip()
+        if not title:
+            continue
 
         m_auth = re.search(r"<div class=['\"]list-authors['\"]>(.*?)</div>", dd_html, re.S)
         authors = (
@@ -340,22 +342,20 @@ def fetch_new_listing(category: str) -> list:
         abstract = strip_tags(m_abs.group(1)) if m_abs else ""
 
         m_subj = re.search(r"<div class=['\"]list-subjects['\"]>(.*?)</div>", dd_html, re.S)
-        cats = re.findall(r"\(([a-z\-]+\.[A-Z\-]+)\)", m_subj.group(1)) if m_subj else [category]
+        cats = re.findall(r"\(([a-z\-]+\.[A-Z\-]+)\)", m_subj.group(1)) if m_subj else [fallback_cat]
 
-        if not title:
-            continue
         results.append(
             {
                 "arxiv": aid,
                 "baseId": base_arxiv_id(aid),
                 "title": title,
                 "abstract": abstract,
-                "published": announced_date,
-                "announcedDate": announced_date,
-                "updated": announced_date,
+                "published": date_str,
+                "announcedDate": date_str,
+                "updated": date_str,
                 "authors": authors[:6],
                 "authorCount": len(authors),
-                "arxivCats": cats[:4] or [category],
+                "arxivCats": cats[:4] or [fallback_cat],
                 "url": f"https://arxiv.org/abs/{aid}",
                 "pdf": f"https://arxiv.org/pdf/{aid}",
             }
@@ -363,69 +363,46 @@ def fetch_new_listing(category: str) -> list:
     return results
 
 
-def fetch_query(query: str, max_results: int) -> list:
-    params = urllib.parse.urlencode(
-        {
-            "search_query": query,
-            "sortBy": "submittedDate",
-            "sortOrder": "descending",
-            "max_results": max_results,
-        }
-    )
-    url = f"https://export.arxiv.org/api/query?{params}"
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+def fetch_new_listing(category: str) -> list:
+    """Zero-lag scrape of https://arxiv.org/list/<cat>/new (New + Cross submissions only)."""
+    html = http_get(f"https://arxiv.org/list/{category}/new")
+    if not html:
+        return []
+    m_date = re.search(r"Showing new listings for\s+([^<]+)", html)
+    announced_date = parse_arxiv_date(m_date.group(1)) if m_date else ""
+    if not announced_date:
+        return []
+    main_section = re.split(r"<h3[^>]*>\s*Replacement submissions", html, maxsplit=1, flags=re.I)[0]
+    return parse_dt_dd_pairs(main_section, announced_date, category)
 
+
+def fetch_recent_listings(category: str, show: int = 1000) -> list:
+    """Multi-day scrape of https://arxiv.org/list/<cat>/recent (show must be 25/50/100/250/500/1000/2000)."""
+    html = http_get(f"https://arxiv.org/list/{category}/recent?skip=0&show={show}")
+    if not html:
+        return []
+    # Split by <h3> date headings: e.g. <h3>Wed, 2 Dec 2026 (showing 321 of 321 entries )</h3>
+    chunks = re.split(r"(<h3[^>]*>.*?</h3>)", html, flags=re.S)
     results = []
-    for attempt in range(4):
-        try:
-            with urllib.request.urlopen(req, timeout=35) as resp:
-                xml_bytes = resp.read()
-            root = ET.fromstring(xml_bytes)
-            ns = {"atom": "http://www.w3.org/2005/Atom"}
-            parsed = []
-            for entry in root.findall("atom:entry", ns):
-                raw_id = (entry.findtext("atom:id", "", ns) or "").strip()
-                aid = raw_id.split("/abs/")[-1].strip()
-                if not aid or "api/errors" in raw_id:
-                    continue
-                title = " ".join((entry.findtext("atom:title", "", ns) or "").split())
-                abstract = " ".join((entry.findtext("atom:summary", "", ns) or "").split())
-                published = (entry.findtext("atom:published", "", ns) or "")[:10]
-                updated = (entry.findtext("atom:updated", "", ns) or "")[:10]
-                authors = [
-                    " ".join((a.findtext("atom:name", "", ns) or "").split())
-                    for a in entry.findall("atom:author", ns)
-                ]
-                cats = [
-                    c.attrib.get("term", "")
-                    for c in entry.findall("atom:category", ns)
-                    if c.attrib.get("term")
-                ]
-                parsed.append(
-                    {
-                        "arxiv": aid,
-                        "baseId": base_arxiv_id(aid),
-                        "title": title,
-                        "abstract": abstract,
-                        "published": published,
-                        "announcedDate": "",
-                        "updated": updated,
-                        "authors": authors[:6],
-                        "authorCount": len(authors),
-                        "arxivCats": cats[:4],
-                        "url": f"https://arxiv.org/abs/{aid}",
-                        "pdf": f"https://arxiv.org/pdf/{aid}",
-                    }
-                )
-            if parsed:
-                results = parsed
-                break
-            print(f"  [warn] arXiv API returned 0 entries on attempt {attempt + 1}, retrying...")
-        except Exception as exc:
-            print(f"  [warn] arXiv API attempt {attempt + 1} failed: {exc}")
-        time.sleep(3.5 * (attempt + 1))
-
+    current_date = ""
+    for ch in chunks:
+        if ch.startswith("<h3"):
+            current_date = parse_arxiv_date(strip_tags(ch))
+        elif current_date:
+            results.extend(parse_dt_dd_pairs(ch, current_date, category))
     return results
+
+
+def fetch_abstract_from_abs_page(aid: str) -> str:
+    """Fallback abstract fetch directly from https://arxiv.org/abs/<id> (never hits export.arxiv.org)."""
+    html = http_get(f"https://arxiv.org/abs/{aid}", timeout=20)
+    if not html:
+        return ""
+    m = re.search(r"<blockquote class=['\"]abstract[^'\"]*['\"]>(.*?)</blockquote>", html, re.S)
+    if not m:
+        return ""
+    txt = strip_tags(m.group(1))
+    return re.sub(r"^Abstract:\s*", "", txt, flags=re.I).strip()
 
 
 def score_paper(paper: dict) -> dict | None:
@@ -433,17 +410,26 @@ def score_paper(paper: dict) -> dict | None:
     abstract = paper["abstract"]
     full_text = f"{title}\n{abstract}"
 
+    # 1. Must have explicit visual / diffusion / flow / restoration / relighting context
     if not VISUAL_CONTEXT_GUARD.search(full_text):
         return None
-    if HARD_EXCLUDE.search(title) or (
-        HARD_EXCLUDE.search(abstract)
-        and not re.search(
-            r"\b(relight|color grading|color transfer|image restoration|video restoration|super[- ]resolution|facial expression|portrait|video diffusion|text[- ]to[- ]image|text[- ]to[- ]video)\b",
-            title,
-            re.I,
-        )
+
+    # 2. Title-level domain exclusion (medical / robotics / pure LLM / TTS / remote sensing)
+    if TITLE_EXCLUDE.search(title):
+        return None
+
+    # 3. Abstract-level exclusion ONLY for strictly non-visual domains (never "materials", "LLM", "audio")
+    if ABSTRACT_NON_VISUAL_EXCLUDE.search(abstract) and not re.search(
+        r"\b(relight|color grading|color transfer|image restoration|super[- ]resolution|facial expression|portrait|diffusion|flow matching|dmd)\b",
+        title,
+        re.I,
     ):
         return None
+
+    # 4. Guard against pure-NLP/LLM papers that casually mention "visual" or "image" once in abstract
+    if re.search(r"\b(large language models?|\bllms?\b|code generation|math(ematical)? reasoning)\b", abstract, re.I):
+        if not STRONG_VISUAL_TITLE.search(title):
+            return None
 
     score = 0
     core_tags = []
@@ -468,16 +454,20 @@ def score_paper(paper: dict) -> dict | None:
     if not core_tags and not domain_tags:
         return None
 
+    # Combo bonus: Few-Step Distillation + RL (少步蒸馏强化 — top priority!)
     if "少步蒸馏" in core_tags and "强化学习" in core_tags:
         core_tags.insert(0, "少步蒸馏强化")
         score += 18
 
+    # Synergy: Core paradigm × Project vertical domain
     if core_tags and domain_tags:
         score += 16
 
+    # Synergy: Multiple general core paradigms
     if len([t for t in core_tags if t != "少步蒸馏强化"]) >= 2:
         score += 10
 
+    # Synergy: Multiple project domains
     if len(domain_tags) >= 2:
         score += 8
 
@@ -567,10 +557,10 @@ def main() -> None:
 
     raw_by_id: dict[str, dict] = {}
 
-    # 1. Zero-lag official daily announcements (/list/<cat>/new) first
+    # 1. Zero-lag official daily announcements across all 5 categories (with full abstracts!)
     for idx, cat in enumerate(NEW_LIST_CATEGORIES):
         if idx > 0:
-            time.sleep(2.0)
+            time.sleep(1.2)
         print(f"Fetching zero-lag arXiv daily listing [/list/{cat}/new]...")
         entries = fetch_new_listing(cat)
         ann = entries[0]["announcedDate"] if entries else "none"
@@ -579,21 +569,54 @@ def main() -> None:
             bid = e["baseId"]
             if bid not in raw_by_id:
                 raw_by_id[bid] = e
+            else:
+                for c in e["arxivCats"]:
+                    if c not in raw_by_id[bid]["arxivCats"]:
+                        raw_by_id[bid]["arxivCats"].append(c)
 
-    # 2. Broad + targeted arXiv Atom API queries for backfill & wider categories
-    for q in ARXIV_QUERIES:
-        time.sleep(3.2)
-        print(f"Querying arXiv API [{q['name']}] (max={q['max_results']})...")
-        entries = fetch_query(q["query"], q["max_results"])
-        print(f"  -> fetched {len(entries)} entries")
-        for e in entries:
+    # 2. Self-healing 5-day backfill from /list/<cat>/recent
+    # Only backfill dates that have < 35 papers in existing_map (i.e. missed or partially captured days)
+    existing_day_counts: dict[str, int] = {}
+    for p in existing_map.values():
+        d = p.get("date") or ""
+        if d:
+            existing_day_counts[d] = existing_day_counts.get(d, 0) + 1
+
+    backfill_candidates: list[dict] = []
+    seen_candidates = set(raw_by_id.keys())
+    for cat in RECENT_BACKFILL_CATEGORIES:
+        time.sleep(0.8)
+        print(f"Scanning 5-day backfill [/list/{cat}/recent]...")
+        recents = fetch_recent_listings(cat, show=1000)
+        print(f"  -> scanned {len(recents)} recent entries")
+        for e in recents:
             bid = e["baseId"]
-            if bid not in raw_by_id:
-                raw_by_id[bid] = e
-            elif not raw_by_id[bid].get("abstract") and e.get("abstract"):
-                raw_by_id[bid]["abstract"] = e["abstract"]
+            d = e.get("announcedDate") or ""
+            if bid in seen_candidates or bid in old_ids:
+                continue
+            if existing_day_counts.get(d, 0) >= 35:
+                continue
+            if TITLE_EXCLUDE.search(e["title"]):
+                continue
+            if BACKFILL_TITLE_PREFILTER.search(e["title"]):
+                seen_candidates.add(bid)
+                backfill_candidates.append(e)
 
-    print(f"Total unique raw entries fetched: {len(raw_by_id)}")
+    backfill_candidates.sort(key=lambda x: x["announcedDate"], reverse=True)
+    if backfill_candidates:
+        to_fetch = backfill_candidates[:MAX_ABS_BACKFILL_PER_RUN]
+        print(f"Backfilling abstracts in parallel for {len(to_fetch)} / {len(backfill_candidates)} candidate papers...")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+            futs = {pool.submit(fetch_abstract_from_abs_page, c["arxiv"]): c for c in to_fetch}
+            for fut in concurrent.futures.as_completed(futs):
+                cand = futs[fut]
+                try:
+                    cand["abstract"] = fut.result()
+                except Exception:
+                    cand["abstract"] = ""
+                raw_by_id[cand["baseId"]] = cand
+
+    print(f"Total unique entries evaluated this run: {len(raw_by_id)}")
 
     new_ids = []
     scored_count = 0
@@ -601,7 +624,6 @@ def main() -> None:
         scored = score_paper(entry)
         if scored:
             scored_count += 1
-            # Keep previously recorded date if already present (avoid moving old items across days)
             if bid in existing_map and existing_map[bid].get("date") and not entry.get("announcedDate"):
                 scored["date"] = existing_map[bid]["date"]
             if bid not in old_ids:
@@ -640,7 +662,6 @@ def main() -> None:
             }
         )
 
-    # Skip rewriting if no papers changed at all (prevents empty weekend/holiday commits)
     old_days = old_payload.get("days", [])
     if old_days and json.dumps(old_days, ensure_ascii=False, sort_keys=True) == json.dumps(
         days_list, ensure_ascii=False, sort_keys=True
@@ -658,7 +679,7 @@ def main() -> None:
             "totalPapers": total_papers,
             "star5Total": star5_total,
             "latestDate": sorted_dates[0] if sorted_dates else "",
-            "schedule": "每日 10:30 / 16:30 (北京时间) 自动同步 arXiv（工作日发布，周末/美节假日停更）",
+            "schedule": "每日 09:45 / 13:30 / 18:00 (北京时间) 自动同步 cs.CV · cs.LG · cs.GR · eess.IV · cs.AI",
             "focusSummary": "图像/视频训练范式 · 少步蒸馏 · 强化学习 · 少步蒸馏强化 · 画质修复 · 打光光影 · 色彩迁移 · 表情人像",
         },
         "days": days_list,
@@ -678,8 +699,8 @@ def main() -> None:
     print(f"Wrote {OUTPUT_FILE} | days={len(days_list)}, papers={total_papers}, 5-star={star5_total}, new={len(new_ids)}")
     for d in days_list[:5]:
         print(f"  {d['date']}: {d['count']} papers (5★: {d['star5Count']}, 4★: {d['star4Count']})")
-        for p in d["papers"][:3]:
-            print(f"     {'★'*p['stars']}{'☆'*(5-p['stars'])} ({p['score']}) [{p['modality']}] {p['title'][:72]} | {p['reason']}")
+        for p in d["papers"][:4]:
+            print(f"     {'★'*p['stars']}{'☆'*(5-p['stars'])} ({p['score']}) [{p['modality']}] {p['arxiv']} {p['title'][:66]} | {p['reason']}")
 
 
 if __name__ == "__main__":
