@@ -32,10 +32,10 @@ from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent
 OUTPUT_FILE = ROOT_DIR / "daily-papers.js"
-MAX_DAYS_TO_KEEP = 45
+MAX_DAYS_TO_KEEP = 60
 MAX_PAPERS_PER_DAY = 120
 MIN_SCORE_THRESHOLD = 28
-MAX_ABS_BACKFILL_PER_RUN = 40
+MAX_ABS_BACKFILL_PER_RUN = 60
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -48,19 +48,21 @@ RECENT_BACKFILL_CATEGORIES = ["cs.CV", "cs.LG", "cs.GR", "eess.IV"]
 
 # ---------- Relevance Scoring Rules ----------
 
-# Explicit visual / image / video / diffusion / restoration / lighting context
+# Explicit visual / image / video / diffusion / restoration / lighting / rendering / character animation context
 VISUAL_CONTEXT_GUARD = re.compile(
     r"\b("
     r"image|images|video|videos|visual|vision|photo|photographic|portrait|portraits|"
-    r"face|faces|facial|head avatar|talking head|relight|relighting|relightable|"
+    r"face|faces|facial|head avatar|talking head|character animation|human animation|"
+    r"motion transfer|motion editing|motion control|generative rendering|neural rendering|"
+    r"video renderer|reference rendering|relight|relighting|relightable|"
     r"illumination|lighting|shadow|shading|color transfer|color grading|tone mapping|"
     r"colorization|harmonization|makeup transfer|super[- ]resolution|image restoration|"
     r"video restoration|deblurring|dehazing|deraining|inpainting|low[- ]light|upscaling|"
     r"texture|text[- ]to[- ]image|text[- ]to[- ]video|image[- ]to[- ]video|t2i|t2v|i2v|v2v|"
     r"pixel[- ]space|video vae|image tokenizer|video tokenizer|frame interpolation|"
-    r"flux|sdxl|sd3|sd3\.5|stable diffusion|sana|wan2|sora|qwen[- ]image|"
-    r"diffusion transformer|dit|mmdit|diffusion model|flow matching|rectified flow|"
-    r"distribution matching distillation|dmd2?|drawbench|geneval|vbench|gaussian splat"
+    r"flux|sdxl|sd3|sd3\.5|stable diffusion|sana|wan2|sora|minimax|qwen[- ]image|"
+    r"diffusion transformer|dit|mmdit|diffusion model|flow[- ]matching|rectified[- ]flow|"
+    r"distribution matching|dmd2?|drawbench|geneval|vbench|gaussian splat"
     r")\b",
     re.I,
 )
@@ -69,11 +71,13 @@ VISUAL_CONTEXT_GUARD = re.compile(
 BACKFILL_TITLE_PREFILTER = re.compile(
     r"\b("
     r"diffusion|flow[- ]?match|rectified|flow[- ]?map|distill|dmd|few[- ]step|one[- ]step|"
-    r"1[- ]step|4[- ]step|consistency|mean ?flow|shortcut|forcing|grpo|dpo|rlhf|ppo|reward|"
-    r"post[- ]training|preference|reinforc|align|dit|mmdit|vae|tokenizer|denoising|cfg|"
-    r"guidance|relight|lighting|illumination|shadow|shading|hdr|flash|color|colour|tone|"
-    r"lut|harmoniz|makeup|restor|super[- ]resolution|upscal|deblur|dehaze|derain|low[- ]light|"
-    r"artifact|inpaint|expression|portrait|talking|reenact|avatar|face|facial|lip[- ]?sync|"
+    r"two[- ]step|four[- ]step|1[- ]step|2[- ]step|4[- ]step|consistency|mean ?flow|shortcut|"
+    r"forcing|grpo|dpo|rlhf|ppo|reward|post[- ]training|preference|reinforc|align|dit|mmdit|"
+    r"vae|tokenizer|denoising|cfg|guidance|relight|lighting|illumination|shadow|shading|hdr|"
+    r"flash|color|colour|tone|lut|harmoniz|makeup|restor|super[- ]resolution|upscal|deblur|"
+    r"dehaze|derain|low[- ]light|artifact|inpaint|expression|portrait|talking|reenact|avatar|"
+    r"face|facial|lip[- ]?sync|character|animation|animate|motion|pose|render|renderer|"
+    r"controllable|controlnet|lora|reference[- ]guided|reference[- ]based|instruction[- ]guided|"
     r"video generation|image generation|video editing|image editing|text[- ]to[- ]image|"
     r"text[- ]to[- ]video|image[- ]to[- ]video|pixel[- ]space|autoregressive.{0,15}(image|video)"
     r")\b",
@@ -103,7 +107,8 @@ STRONG_VISUAL_TITLE = re.compile(
     r"\b("
     r"image|video|visual|diffusion|flow|dmd|grpo|distill|relight|lighting|illumination|"
     r"shadow|color|colour|tone|restoration|super[- ]resolution|deblur|dehaze|portrait|"
-    r"face|facial|expression|avatar|talking|vae|dit|mmdit|t2i|t2v|i2v|editing|generation|synthesis"
+    r"face|facial|expression|avatar|talking|character|animation|animate|motion|render|renderer|"
+    r"vae|dit|mmdit|t2i|t2v|i2v|editing|generation|synthesis"
     r")\b",
     re.I,
 )
@@ -125,12 +130,11 @@ CORE_RULES = [
         "title_bonus": 12,
         "patterns": [
             r"\bfew[- ]step\b",
-            r"\bone[- ]step\b",
-            r"\b1[- ]step\b",
-            r"\b4[- ]step\b",
+            r"\bone[- ]step\b|\btwo[- ]step\b|\bfour[- ]step\b|\beight[- ]step\b",
+            r"\b1[- ]step\b|\b2[- ]step\b|\b4[- ]step\b|\b8[- ]step\b",
             r"\bstep distillation\b",
             r"\bconsistency (model|distillation|trajectory)\b",
-            r"\bdistribution matching distillation\b",
+            r"\bdistribution matching\b",
             r"\b(rise[- ]?)?dmd2?\b",
             r"\bmean ?flow\b",
             r"\bshortcut model",
@@ -141,9 +145,10 @@ CORE_RULES = [
             r"\bscore distillation\b",
             r"\bon[- ]policy distillation\b",
             r"\bself[- ]forcing\b|\bmass forcing\b|\bdraft forcing\b",
+            r"\bblock[- ]causal\b.{0,35}\b(streaming|video|render|diffusion|generat)",
             r"\b(diffusion|video|image) distillation\b",
-            r"\bdistill(ed|ing|ation)?\b.{0,35}\b(diffusion|flow|generator|video|image)\b",
-            r"\b(diffusion|flow|generator|video|image)\b.{0,35}\bdistill(ed|ing|ation)\b",
+            r"\bdistill(ed|ing|ation)?\b.{0,35}\b(diffusion|flow|generator|video|image|render)",
+            r"\b(diffusion|flow|generator|video|image|render).{0,35}\bdistill(ed|ing|ation)\b",
             r"\bfast sampling\b|\baccelerat(ed|ing|ion)\b.{0,25}\b(diffusion|flow|sampling)\b",
         ],
     },
@@ -177,8 +182,8 @@ CORE_RULES = [
         "weight": 38,
         "title_bonus": 10,
         "patterns": [
-            r"\bflow matching\b",
-            r"\brectified flow\b",
+            r"\bflow[- ]matching\b",
+            r"\brectified[- ]flow\b",
             r"\bdiffusion transformer\b|\bmmdit\b",
             r"\btraining paradigm\b|\btraining[- ]free\b.{0,25}\b(diffusion|flow|video|image)",
             r"\brepresentation alignment\b|\brepa\b",
@@ -193,12 +198,44 @@ CORE_RULES = [
             r"\bmasked (image|video) (modeling|generation)\b",
             r"\bautoregressive (image|video) (generation|model)",
             r"\bdiffusion forcing\b",
+            r"\bin[- ]context (lora|generation|editing|video)\b|\bcontrol lora\b",
+            r"\breference (pathway|shortcut)\b|\binstruction contrast\b",
         ],
     },
 ]
 
 # Project vertical application domains (主力落地领域)
 DOMAIN_RULES = [
+    {
+        "tag": "可控渲染与编辑",
+        "weight": 42,
+        "title_bonus": 11,
+        "patterns": [
+            r"\bgenerative (reference )?render(ing|er)\b",
+            r"\breference (render(ing|er)|video editing|guided (video|image))\b",
+            r"\bstructure[- ]conditioned\b.{0,30}\b(video|image|render|generat)",
+            r"\bstructure[- ]guided\b.{0,30}\b(video|image|render|distribution|generat|editing)",
+            r"\bvideo renderer\b|\bneural renderer\b.{0,30}\b(video|diffusion|flow|generative)",
+            r"\binstruction[- ](guided|based|driven) (video|image|character|motion) (editing|animation|generation)\b",
+            r"\bcontrollable (video|image) (generation|synthesis|editing|rendering)\b",
+            r"\bcontrol lora\b|\bstructural (control|representation).{0,30}\b(video|render|generat)",
+            r"\breference[- ]based (image|video) (editing|generation|rendering)\b",
+        ],
+    },
+    {
+        "tag": "角色与动作驱动",
+        "weight": 42,
+        "title_bonus": 11,
+        "patterns": [
+            r"\bcharacter (image )?animation\b|\bcharacter (replacement|swap|editing|video)\b",
+            r"\bhuman (image |video )?animation\b|\bfull[- ]body animation\b",
+            r"\bmotion (transfer|editing|control|copying|customization|retargeting)\b",
+            r"\bpose[- ]guided\b.{0,25}\b(video|image|human|character|generation|animation)",
+            r"\bpose transfer\b|\bskeleton[- ](driven|guided)\b.{0,25}\b(video|animation|render)",
+            r"\bdance generation\b|\banimate a character\b",
+            r"\bsubject[- ]driven (video|image) (generation|editing)\b",
+        ],
+    },
     {
         "tag": "打光与光影",
         "weight": 44,
@@ -680,7 +717,7 @@ def main() -> None:
             "star5Total": star5_total,
             "latestDate": sorted_dates[0] if sorted_dates else "",
             "schedule": "每日 09:45 / 13:30 / 18:00 (北京时间) 自动同步 cs.CV · cs.LG · cs.GR · eess.IV · cs.AI",
-            "focusSummary": "图像/视频训练范式 · 少步蒸馏 · 强化学习 · 少步蒸馏强化 · 画质修复 · 打光光影 · 色彩迁移 · 表情人像",
+            "focusSummary": "图像/视频训练范式 · 少步蒸馏 · 强化学习 · 少步蒸馏强化 · 可控渲染与编辑 · 角色与动作驱动 · 画质修复 · 打光光影 · 色彩迁移 · 表情人像",
         },
         "days": days_list,
     }
