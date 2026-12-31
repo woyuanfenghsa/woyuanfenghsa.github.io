@@ -56,7 +56,9 @@ VISUAL_CONTEXT_GUARD = re.compile(
     r"motion transfer|motion editing|motion control|generative rendering|neural rendering|"
     r"video renderer|reference rendering|relight|relighting|relightable|"
     r"illumination|lighting|shadow|shading|color transfer|color grading|tone mapping|"
-    r"colorization|harmonization|makeup transfer|super[- ]resolution|image restoration|"
+    r"colorization|colorize|colorizing|colourisation|colourise|grayscale|greyscale|monochrome|"
+    r"black[- ]and[- ]white|old film|color propagation|"
+    r"harmonization|makeup transfer|super[- ]resolution|image restoration|"
     r"video restoration|deblurring|dehazing|deraining|inpainting|low[- ]light|upscaling|"
     r"texture|text[- ]to[- ]image|text[- ]to[- ]video|image[- ]to[- ]video|t2i|t2v|i2v|v2v|"
     r"pixel[- ]space|video vae|image tokenizer|video tokenizer|frame interpolation|"
@@ -74,7 +76,8 @@ BACKFILL_TITLE_PREFILTER = re.compile(
     r"two[- ]step|four[- ]step|1[- ]step|2[- ]step|4[- ]step|consistency|mean ?flow|shortcut|"
     r"forcing|grpo|dpo|rlhf|ppo|reward|post[- ]training|preference|reinforc|align|dit|mmdit|"
     r"vae|tokenizer|denoising|cfg|guidance|relight|lighting|illumination|shadow|shading|hdr|"
-    r"flash|color|colour|tone|lut|harmoniz|makeup|restor|super[- ]resolution|upscal|deblur|"
+    r"flash|color|colour|coloriz|colouris|grayscale|greyscale|monochrome|black[- ]and[- ]white|"
+    r"old film|tone|lut|harmoniz|makeup|restor|super[- ]resolution|upscal|deblur|"
     r"dehaze|derain|low[- ]light|artifact|inpaint|expression|portrait|talking|reenact|avatar|"
     r"face|facial|lip[- ]?sync|character|animation|animate|motion|pose|render|renderer|"
     r"controllable|controlnet|lora|reference[- ]guided|reference[- ]based|instruction[- ]guided|"
@@ -106,7 +109,8 @@ TITLE_EXCLUDE = re.compile(
 STRONG_VISUAL_TITLE = re.compile(
     r"\b("
     r"image|video|visual|diffusion|flow|dmd|grpo|distill|relight|lighting|illumination|"
-    r"shadow|color|colour|tone|restoration|super[- ]resolution|deblur|dehaze|portrait|"
+    r"shadow|color|colour|coloriz|colouris|grayscale|greyscale|monochrome|black[- ]and[- ]white|"
+    r"film|tone|restoration|super[- ]resolution|deblur|dehaze|portrait|"
     r"face|facial|expression|avatar|talking|character|animation|animate|motion|render|renderer|"
     r"vae|dit|mmdit|t2i|t2v|i2v|editing|generation|synthesis"
     r")\b",
@@ -207,6 +211,24 @@ CORE_RULES = [
 # Project vertical application domains (主力落地领域)
 DOMAIN_RULES = [
     {
+        "tag": "视频上色",
+        "weight": 46,
+        "title_bonus": 14,
+        "patterns": [
+            r"\bvideo coloriz(ation|e|ing|er)\b|\bvideo colouris(ation|e|ing|er)\b",
+            r"\bcoloriz(ation|e|ing|er)\b.{0,35}\b(video|film|movie|footage|anime|cartoon|temporal|sequence|clip|frames?)\b",
+            r"\b(video|film|movie|footage|anime|cartoon|historical|archival|old film|legacy|grayscale|greyscale|monochrome|black[- ]and[- ]white|b&w).{0,35}\bcoloriz(ation|e|ing|er)\b",
+            r"\bcolouris(ation|e|ing|er)\b.{0,35}\b(video|film|movie|footage|temporal|frames?)\b",
+            r"\b(grayscale|greyscale|monochrome|black[- ]and[- ]white|b&w)\s+(video|film|footage|movie|cinema|animation)\b",
+            r"\bcolor propagation\b.{0,35}\b(video|frame|temporal|coloriz)",
+            r"\b(exemplar|reference|text|scribble|hint|stroke)[- ](based|guided|driven)\s+(video\s+|image\s+)?coloriz(ation|ing)\b",
+            r"\b(line[- ]?art|sketch|manga|anime|cartoon)\s+(video\s+)?coloriz(ation|ing)\b",
+            r"\bold film (restoration|coloriz(ation|ing)|enhancement)\b",
+            r"\b(automatic|interactive|deep|diffusion|generative)\s+(video\s+|image\s+)?coloriz(ation|ing)\b",
+            r"\bcoloriz(ation|ing)\b|\bcolouris(ation|ing)\b",
+        ],
+    },
+    {
         "tag": "可控渲染与编辑",
         "weight": 42,
         "title_bonus": 11,
@@ -261,7 +283,6 @@ DOMAIN_RULES = [
             r"\bcolor grading\b|\bcolour grading\b",
             r"\btone mapping\b|\btonemapping\b",
             r"\bcolor harmonization\b|\bimage harmonization\b",
-            r"\bcolorization\b|\bcolourisation\b",
             r"\b3d lut\b|\blook[- ]up table\b|\blut\b.{0,20}\b(color|tone|grade|photo)",
             r"\bcolor (style|palette|consistency|correction|enhancement|retouching|editing)\b",
             r"\bwhite balance\b|\bphotographic (style|look|retouching)\b",
@@ -308,7 +329,7 @@ DOMAIN_RULES = [
 ]
 
 VIDEO_PATTERN = re.compile(
-    r"\b(video|t2v|i2v|v2v|temporal|frame interpolation|motion|wan2|sora|kling|hunyuanvideo|cogvideo|talking head|portrait animation)\b",
+    r"\b(video|t2v|i2v|v2v|temporal|frame interpolation|motion|film|footage|wan2|sora|kling|hunyuanvideo|cogvideo|talking head|portrait animation)\b",
     re.I,
 )
 IMAGE_PATTERN = re.compile(
@@ -717,7 +738,7 @@ def main() -> None:
             "star5Total": star5_total,
             "latestDate": sorted_dates[0] if sorted_dates else "",
             "schedule": "每日 09:45 / 13:30 / 18:00 (北京时间) 自动同步 cs.CV · cs.LG · cs.GR · eess.IV · cs.AI",
-            "focusSummary": "图像/视频训练范式 · 少步蒸馏 · 强化学习 · 少步蒸馏强化 · 可控渲染与编辑 · 角色与动作驱动 · 画质修复 · 打光光影 · 色彩迁移 · 表情人像",
+            "focusSummary": "图像/视频训练范式 · 少步蒸馏 · 强化学习 · 少步蒸馏强化 · 视频上色 · 可控渲染与编辑 · 角色与动作驱动 · 画质修复 · 打光光影 · 色彩迁移 · 表情人像",
         },
         "days": days_list,
     }
